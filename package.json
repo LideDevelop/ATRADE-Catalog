@@ -1,0 +1,7 @@
+{
+  "name": "atrade-catalog-builder",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "dependencies": { "jpeg-js": "0.4.4" }
+}

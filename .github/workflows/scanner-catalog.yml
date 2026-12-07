@@ -1,0 +1,122 @@
+name: Catálogo ATRADE
+run-name: Catálogo ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Identificador UUID da solicitação
+        required: true
+        type: string
+      mode:
+        description: Operação
+        type: choice
+        options: [update, bootstrap, rollback]
+        default: update
+
+concurrency:
+  group: scanner-catalog
+  cancel-in-progress: false
+permissions: {}
+
+jobs:
+  prepare:
+    if: github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      publish: ${{ steps.prepare.outputs.publish }}
+      version: ${{ steps.prepare.outputs.version }}
+      package_sha: ${{ steps.prepare.outputs.package_sha }}
+      index_sha: ${{ steps.prepare.outputs.index_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.19.0'
+      - name: Instalar a dependência fixada
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Recuperar progresso de uma falha recente
+        if: inputs.mode == 'update'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow scanner-catalog.yml --branch main --event workflow_dispatch --status failure --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ "$last" =~ ^[0-9]+$ ]]; then
+            gh run download "$last" --repo "$GITHUB_REPOSITORY" --name scanner-checkpoints --dir .work/checkpoints || true
+          fi
+      - name: Detectar e gerar candidato
+        id: prepare
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          [[ "$REQUEST_ID" =~ ^[a-fA-F0-9-]{36}$ ]]
+          node --experimental-transform-types bin/publish.mjs "$MODE"
+      - name: Sem alterações
+        if: steps.prepare.outputs.publish == 'false'
+        run: echo 'O catálogo ativo corresponde aos dados detectados.'
+      - name: Validar e publicar pacote imutável
+        if: steps.prepare.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-transform-types bin/publish.mjs release
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        if: steps.prepare.outputs.publish == 'true'
+        with:
+          path: site
+          retention-days: 1
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        if: steps.prepare.outputs.publish == 'true'
+        with:
+          name: previous-pages
+          path: rollback-site
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure() && inputs.mode == 'update'
+        with:
+          name: scanner-checkpoints
+          path: .work/checkpoints/checkpoints-*/*.jsonl
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: ignore
+
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.19.0'
+      - name: Publicar no Pages
+        id: pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+      - name: Verificar publicação
+        id: verify
+        env:
+          EXPECTED_CATALOG_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_PACKAGE_SHA: ${{ needs.prepare.outputs.package_sha }}
+          EXPECTED_INDEX_SHA: ${{ needs.prepare.outputs.index_sha }}
+        run: node --experimental-transform-types bin/publish.mjs verify
+      - name: Restaurar a publicação anterior em caso de falha
+        if: failure() && steps.pages.outcome != 'skipped'
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        with:
+          artifact_name: previous-pages

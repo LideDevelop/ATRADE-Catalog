@@ -1,0 +1,7 @@
+node_modules/
+.work/
+site/
+rollback-site/
+*.atrade
+*.pem
+.env*
