@@ -15,6 +15,7 @@ import { ART_BYTES, describeArt, describeFrame } from '../src/vision/descriptor.
 import type { Pixels } from '../src/vision/descriptor'
 import { digest, readArchive, readIndex, reusableGroup, writeIndex } from './incremental.ts'
 import type { ReferenceIndex } from './incremental.ts'
+import provisional from './provisional-reference-urls.json' with { type: 'json' }
 
 interface Face {
   name?: string
@@ -71,6 +72,12 @@ const excluded = { nonPaper: 0, duplicate: 0, unsupportedFinish: 0 }
 let previous: Awaited<ReturnType<typeof readArchive>> | undefined
 let referenceIndex: ReferenceIndex = {}
 const nextReferences: ReferenceIndex = Object.create(null)
+const knownProvisionalUrls = new Set(provisional.urlSha256)
+const learnedProvisionalUrls = new Set<string>()
+function usableReference(reference?: Reference) {
+  const image = reference?.image
+  return image && !knownProvisionalUrls.has(digest(image)) ? image : undefined
+}
 let imageRequests = 0
 let changed = false
 
@@ -220,6 +227,16 @@ async function pixels(url: string): Promise<Pixels | undefined> {
       return
     }
   }
+  if (digest(bytes) === provisional.contentSha256) {
+    const urlDigest = hashes(url)
+    knownProvisionalUrls.add(urlDigest)
+    learnedProvisionalUrls.add(urlDigest)
+    if (!cached) {
+      await writeFile(file + '.part', bytes)
+      await rename(file + '.part', file)
+    }
+    return
+  }
   let decoded: Pixels
   try {
     decoded = jpeg.decode(bytes, { maxResolutionInMP: 3, maxMemoryUsageInMB: 24 })
@@ -279,7 +296,7 @@ async function processGroups(rows: [string, LocalGroup][], descriptors: Uint8Arr
       const [key, { group, references }] = rows[offset]
       group.links.sort((a, b) => a.printing.localeCompare(b.printing, 'en'))
       const old = previous?.groups.get(key)
-      const reusable = reusableGroup(old, referenceIndex[key], references)
+      const reusable = reusableGroup(old, referenceIndex[key], references, knownProvisionalUrls)
       if (reusable) {
         group.links.find(link => link.printing === reusable.printing)!.frame = reusable.frame
         descriptors.set(reusable.art, offset * ART_BYTES)
@@ -290,7 +307,7 @@ async function processGroups(rows: [string, LocalGroup][], descriptors: Uint8Arr
         continue
       }
       const saved = committed.get(key)
-      if (saved && (!saved.art || saved.stamp && digest(references.get(saved.stamp[0])?.image ?? '') === saved.stamp[1])) {
+      if (saved && (!saved.art || saved.stamp && digest(usableReference(references.get(saved.stamp[0])) ?? '') === saved.stamp[1])) {
         const frames = new Map(saved.frames)
         for (const link of group.links) link.frame = frames.get(link.printing)
         if (saved.art) {
@@ -304,17 +321,18 @@ async function processGroups(rows: [string, LocalGroup][], descriptors: Uint8Arr
         progress(Boolean(saved.art))
         continue
       }
-      const refs = group.links.filter(link => references.get(link.printing)?.image)
+      const refs = group.links.filter(link => usableReference(references.get(link.printing)))
       refs.sort((a, b) => Number(references.get(b.printing)?.english) - Number(references.get(a.printing)?.english))
       let hasArt = false
       let failures = 0
       const frames = new Map<string, string>()
       for (const link of refs) {
-        const url = references.get(link.printing)!.image!
+        const url = usableReference(references.get(link.printing))
+        if (!url) continue
         const cachedFrame = frames.get(url)
         if (cachedFrame) { link.frame = cachedFrame; continue }
         const p = await read(url)
-        if (!p) { failures++; continue }
+        if (!p) { if (usableReference(references.get(link.printing))) failures++; continue }
         if (!hasArt) {
           descriptors.set(describeArt(p, group.view), offset * ART_BYTES)
           nextReferences[key] = [link.printing, digest(url)]
@@ -327,7 +345,7 @@ async function processGroups(rows: [string, LocalGroup][], descriptors: Uint8Arr
       if (hasArt) markIndexed?.(group)
       changed ||= !old || JSON.stringify(old.group) !== JSON.stringify(group) ||
         !old.art.equals(Buffer.from(descriptors.subarray(offset * ART_BYTES, (offset + 1) * ART_BYTES)))
-      if (writer && (!failures || hasArt)) {
+      if (writer && (hasArt || ![...references.values()].some(ref => ref.image))) {
         const row: CommittedGroup = { art: hasArt ? Buffer.from(descriptors.subarray(offset * ART_BYTES, (offset + 1) * ART_BYTES)).toString('hex') : '',
           frames: group.links.flatMap(link => link.frame ? [[link.printing, link.frame]] : []), failures }
         row.stamp = nextReferences[key]
@@ -466,17 +484,22 @@ async function run() {
   if (previous) {
     const index = option('--base-index')
     if (!index) throw new Error('Base incremental ausente. Prepare o bootstrap antes de atualizar.')
-    referenceIndex = await readIndex(index, previous.manifest.version)
+    const previousIndex = await readIndex(index, previous.manifest.version)
+    referenceIndex = previousIndex.references
+    for (const hash of previousIndex.provisionalUrls) {
+      knownProvisionalUrls.add(hash)
+      learnedProvisionalUrls.add(hash)
+    }
     changed = prints.size !== previous.printings.size || groups.size !== previous.groups.size ||
       [...prints].some(([id, printing]) => JSON.stringify(printing) !== JSON.stringify(previous!.printings.get(id)))
     const work = [...groups].filter(([key, value]) =>
-      !reusableGroup(previous!.groups.get(key), referenceIndex[key], value.references) &&
-      [...value.references.values()].some(ref => ref.image))
+      !reusableGroup(previous!.groups.get(key), referenceIndex[key], value.references, knownProvisionalUrls) &&
+      [...value.references.values()].some(usableReference))
     if (work.length > 1200 || (mode === 'full' && prints.size < previous.printings.size * .95))
       throw new Error('A alteração excede o limite da atualização gratuita ou indica perda de cobertura.')
     console.log(JSON.stringify({ phase: 'incremental', groupsToScan: work.length, baseline: previous.manifest.version }))
   }
-  const available = [...groups.values()].filter(group => [...group.references.values()].some(ref => ref.image)).length
+  const available = [...groups.values()].filter(group => [...group.references.values()].some(usableReference)).length
   if (mode === 'full') console.log(JSON.stringify({ phase: 'plan', prints: prints.size, groups: groups.size,
     available, sourceDate, excluded, referenceRateMax: 1000 / interval,
     suggestedTemporaryBytes: available * 22_000 + (source?.compressed_size ?? 0) + 200_000_000,
@@ -494,7 +517,7 @@ async function run() {
     resources.push(await saveResource('prints', rows.length, gzipSync(JSON.stringify(rows.map(row => row[1])))))
   }
   const covered = new Set<string>()
-  const checkpointDir = join(cache, 'checkpoints-' + hashes(sourceDate + ENGINE + withFrames).slice(0, 14))
+  const checkpointDir = join(cache, 'checkpoints-' + hashes(sourceDate + ENGINE + withFrames + '-reference-quality-v1').slice(0, 14))
   if (mode === 'full') await mkdir(checkpointDir, { recursive: true })
   let indexed = 0, processed = 0, lastProgress = Date.now()
   const indexingStarted = Date.now()
@@ -522,10 +545,13 @@ async function run() {
       etaMinutesAtRateCap: Math.ceil((available - indexed) * interval / 60_000),
       updatedAt: new Date().toISOString() }, null, 2))
   }
-  const uncoveredWithReference = available - indexed
+  const eligibleAfterScan = [...groups.values()].filter(group => [...group.references.values()].some(usableReference)).length
+  const uncoveredWithReference = eligibleAfterScan - indexed
   const coverage = mode === 'full' && uncoveredWithReference > 0 ? 'sample' : mode
   const manifest = makeManifest(resources, sourceDate, coverage, { printings: prints.size, groups: groups.size, indexed })
-  await coverageReport(output, manifest, prints, covered, { excluded, groupsWithoutReference: groups.size - available,
+  await coverageReport(output, manifest, prints, covered, { excluded, groupsWithoutReference: groups.size - eligibleAfterScan,
+    groupsWithOnlyProvisionalReference: [...groups.values()].filter(group =>
+      [...group.references.values()].some(ref => ref.image) && ![...group.references.values()].some(usableReference)).length,
     groupsWithReferenceNotIndexed: uncoveredWithReference, imageFailures: failureCount, remoteImages, remoteBytes, reusedImages })
   await atomic(join(output, 'manifest.json'), JSON.stringify(manifest))
   console.log(JSON.stringify({ path: output, version: manifest.version, coverage: manifest.counts,
@@ -536,7 +562,7 @@ async function run() {
   }
   if (mode === 'full' && previous && indexed < previous.manifest.counts.indexed * .95)
     throw new Error('O candidato perdeu mais de 5% dos descritores.')
-  await writeIndex(join(output, 'references.json.gz'), manifest.version, nextReferences)
+  await writeIndex(join(output, 'references.json.gz'), manifest.version, nextReferences, learnedProvisionalUrls)
   await atomic(join(output, 'result.json'), JSON.stringify({ changed: !previous || changed }))
 }
 

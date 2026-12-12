@@ -6,6 +6,8 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fetchCatalogBlob, validatePublication } from "../src/catalog/publication.ts";
 import { digest, readArchive, readIndex } from "./incremental.ts";
+import { restorePreparedCorrection } from "./prepared-correction.mjs";
+import preparedCorrection from "./prepared-correction.json" with { type: "json" };
 
 const origin = "https://lidedevelop.github.io/ATRADE-Catalog/";
 const atrade = "https://atradeapp.netlify.app";
@@ -155,12 +157,20 @@ async function saveRollback(current, base) {
   await writeFile(join(folder, ".nojekyll"), "");
 }
 
+async function stageRelease(next, current, currentWithIndex, base) {
+  await writeFile(join(work, "release.json"), JSON.stringify(next));
+  await saveRollback(current, base);
+  await writeSite(next, currentWithIndex);
+  await output("release", "true");
+}
+
 async function prepare() {
   if (!["bootstrap", "update", "rollback"].includes(mode)) throw new Error("Modo inválido.");
   await mkdir(work, { recursive: true });
   await mkdir(site, { recursive: true });
   const current = await remoteJson("manifest.json");
-  const source = mode === "update" ? await sourceMeta() : null;
+  const preparedBase = mode === "update" && preparedCorrection.bases.find(base => base.version === current.catalog.version);
+  const source = mode === "update" && !preparedBase ? await sourceMeta() : null;
   if (source && Date.parse(source.updated_at) <= Date.parse(current.catalog.sourceDate)) {
     console.log("O manifesto publicado já corresponde ao snapshot.");
     await output("publish", "false");
@@ -168,6 +178,16 @@ async function prepare() {
   }
   const base = await loadActive(current);
   const currentWithIndex = await attachIndex(current, base.indexFile);
+  if (preparedBase) {
+    const { publication: next, archive, index } = await restorePreparedCorrection(base, preparedBase, preparedCorrection.additionalProvisionalUrls);
+    validatePublication(next, origin + "manifest.json");
+    const packageFile = relative(next.package.url, /^full-[a-f0-9]+-[a-f0-9]{12}\.atrade$/);
+    const indexFile = relative(next.incremental.url, /^full-[a-f0-9]+-[a-f0-9]{12}-references\.json\.gz$/);
+    await writeFile(join(site, packageFile), archive);
+    await writeFile(join(site, indexFile), index);
+    await stageRelease(next, current, currentWithIndex, base);
+    return;
+  }
   if (mode === "bootstrap") {
     await saveRollback(current, base);
     if (current.previous) {
@@ -208,10 +228,7 @@ async function prepare() {
   const indexFile = join(candidate, "references.json.gz");
   await readIndex(indexFile, catalog.version);
   const next = await attachIndex(manifest, indexFile);
-  await writeFile(join(work, "release.json"), JSON.stringify(next));
-  await saveRollback(current, base);
-  await writeSite(next, currentWithIndex);
-  await output("release", "true");
+  await stageRelease(next, current, currentWithIndex, base);
 }
 
 async function release() {

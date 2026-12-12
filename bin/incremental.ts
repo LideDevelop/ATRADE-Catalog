@@ -50,21 +50,22 @@ export async function readArchive(path: string, expectedHash?: string) {
 }
 
 export async function readIndex(path: string, version: string) {
-  const { catalogVersion, references } = JSON.parse(gunzipSync(await readFile(path), { maxOutputLength: 32 * 1024 * 1024 }).toString())
+  const { catalogVersion, references, provisionalUrls = [] } = JSON.parse(gunzipSync(await readFile(path), { maxOutputLength: 32 * 1024 * 1024 }).toString())
   if (catalogVersion !== version || !references || typeof references !== 'object' || Array.isArray(references) ||
       Object.values(references).some(value => !Array.isArray(value) || value.length !== 2 ||
-        !/^[a-f0-9-]{36}$/.test(value[0]) || !/^[a-f0-9]{64}$/.test(value[1])))
+        !/^[a-f0-9-]{36}$/.test(value[0]) || !/^[a-f0-9]{64}$/.test(value[1])) ||
+      !Array.isArray(provisionalUrls) || provisionalUrls.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))
     throw new Error('Base incremental incompatível com o catálogo.')
-  return references as ReferenceIndex
+  return { references: references as ReferenceIndex, provisionalUrls: provisionalUrls as string[] }
 }
 
-export async function writeIndex(path: string, version: string, references: ReferenceIndex) {
-  await writeFile(path, gzipSync(JSON.stringify({ catalogVersion: version, references })))
+export async function writeIndex(path: string, version: string, references: ReferenceIndex, provisionalUrls: Iterable<string> = []) {
+  await writeFile(path, gzipSync(JSON.stringify({ catalogVersion: version, references, provisionalUrls: [...provisionalUrls].sort() })))
 }
 
 export function reusableGroup(stored: StoredGroup | undefined, stamp: [string, string] | undefined,
-  references: ReadonlyMap<string, { image?: string }>) {
-  if (!stored || !stamp) return
+  references: ReadonlyMap<string, { image?: string }>, provisionalUrls: ReadonlySet<string>) {
+  if (!stored || !stamp || provisionalUrls.has(stamp[1])) return
   const [printing, expected] = stamp
   const image = references.get(printing)?.image
   const link = stored.group.links.find(link => link.printing === printing && link.frame)
