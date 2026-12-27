@@ -68,7 +68,6 @@ export async function fetchCatalogBlob(url: string, limit: number, onBytes = (_r
   const result = response ?? await fetch(url, { credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(240_000) })
   if (!result.ok || !result.body) throw new Error('Fonte de catálogo indisponível (HTTP ' + result.status + ').')
   if (result.url) catalogUrl(result.url, url)
-  if (Number(result.headers.get('content-length')) > limit) throw new Error('Catálogo excede o tamanho anunciado.')
   const reader = result.body.getReader()
   const chunks: Uint8Array<ArrayBuffer>[] = []
   let received = 0

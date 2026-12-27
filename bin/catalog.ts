@@ -60,7 +60,9 @@ const previousImageDir = resolve('.cache/reference-images')
 const sampleNames = ['Black Lotus', 'Sol Ring', 'Lightning Bolt', 'Counterspell', 'Delver of Secrets',
   'Fable of the Mirror-Breaker', 'Boseiju, Who Endures', 'Teferi, Hero of Dominaria', 'Fire // Ice',
   'Tarmogoyf', 'Brainstorm', 'Sheoldred, the Apocalypse', 'Narset, Parter of Veils', 'City of Brass']
-const interval = 167
+const interval = fromArgs.includes('--integral-update') ? 500 : 167
+const integralReceiptName = fromArgs.includes('--integral-update') ?
+  (await import('./integral-rows.mjs')).integralReceiptName : undefined
 let failureCount = 0
 let remoteImages = 0
 let remoteBytes = 0
@@ -181,8 +183,15 @@ async function imageSlot() {
 }
 
 async function imageResponse(url: string) {
+  if (integralReceiptName) {
+    const saved = await readFile(join(cache, 'reference-cooldown.json'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+    if (saved && JSON.parse(saved).until > Date.now()) throw new Error('Aquisição pausada pelo servidor de imagens.')
+  }
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (++imageRequests > 1500) throw new Error('Limite de requisições de imagem atingido.')
+    if (++imageRequests > (integralReceiptName ? 96 : 1500)) throw new Error('Limite de requisições de imagem atingido.')
     await imageSlot()
     const response = await fetch(url, { headers: { 'User-Agent': headers['User-Agent'], Accept: 'image/jpeg' },
       signal: AbortSignal.timeout(20_000) }).catch(() => undefined)
@@ -193,6 +202,10 @@ async function imageResponse(url: string) {
       pausedUntil = Math.max(pausedUntil, Date.now() + Math.max(60_000, delay || 0))
       console.warn('Limite do CDN. Retomada após ' + new Date(pausedUntil).toISOString())
       await response.body?.cancel()
+      if (integralReceiptName) {
+        await atomic(join(cache, 'reference-cooldown.json'), JSON.stringify({ until: pausedUntil }))
+        throw new Error('HTTP 429. Retome somente após o prazo registrado.')
+      }
       if (++rateLimits > 1) throw new Error('Limite de CDN repetido. A geração foi pausada.')
       continue
     }
@@ -306,7 +319,14 @@ async function processGroups(rows: [string, LocalGroup][], descriptors: Uint8Arr
         progress(true)
         continue
       }
-      const saved = committed.get(key)
+      let saved = committed.get(key)
+      if (saved?.stamp && integralReceiptName) {
+        const [printing, source] = saved.stamp
+        const resume = join(cache, 'row-receipts', integralReceiptName(key, printing, source))
+        const jpeg = join(imageDir, source + '.jpg')
+        if (!await stat(resume).then(() => true, () => false) &&
+            !await stat(jpeg).then(() => true, () => false)) saved = undefined
+      }
       if (saved && (!saved.art || saved.stamp && digest(usableReference(references.get(saved.stamp[0])) ?? '') === saved.stamp[1])) {
         const frames = new Map(saved.frames)
         for (const link of group.links) link.frame = frames.get(link.printing)
@@ -563,6 +583,18 @@ async function run() {
   if (mode === 'full' && previous && indexed < previous.manifest.counts.indexed * .95)
     throw new Error('O candidato perdeu mais de 5% dos descritores.')
   await writeIndex(join(output, 'references.json.gz'), manifest.version, nextReferences, learnedProvisionalUrls)
+  const coverageCarry = option('--coverage-carry')
+  if (coverageCarry) {
+    const evidence = JSON.parse(await readFile(coverageCarry, 'utf8'))
+    const absent = evidence.absent.filter((row: { key: string; printing: string; source: string; currentSource?: string; faceName: string | null }) => {
+      const entry = groups.get(row.key)
+      const image = entry?.references.get(row.printing)?.image
+      return image && !nextReferences[row.key] &&
+        (row.currentSource ?? row.source) === digest(image) &&
+        entry?.group.links.some(link => link.printing === row.printing && (link.faceName ?? null) === row.faceName)
+    })
+    await atomic(join(output, 'coverage-carry.json'), JSON.stringify({ ...evidence, absent }))
+  }
   await atomic(join(output, 'result.json'), JSON.stringify({ changed: !previous || changed }))
 }
 

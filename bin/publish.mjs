@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { appendFile, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { tmpdir } from "node:os";
 import { createWriteStream } from "node:fs";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fetchCatalogBlob, validatePublication } from "../src/catalog/publication.ts";
 import { digest, readArchive, readIndex } from "./incremental.ts";
-import { restorePreparedCorrection } from "./prepared-correction.mjs";
-import preparedCorrection from "./prepared-correction.json" with { type: "json" };
 
 const origin = "https://lidedevelop.github.io/ATRADE-Catalog/";
 const atrade = "https://atradeapp.netlify.app";
@@ -31,9 +31,14 @@ function relative(name, pattern) {
   return name;
 }
 
-async function remoteJson(name) {
-  const url = new URL(name, origin).href;
-  return JSON.parse(await (await fetchCatalogBlob(url, 2 * 1024 * 1024)).text());
+async function activeManifest() {
+  const url = new URL("manifest.json?atrade-check=" + Date.now(), origin).href;
+  return Buffer.from(await (await fetchCatalogBlob(url, 128 * 1024)).arrayBuffer());
+}
+
+async function assertActive(expected) {
+  if (digest(await activeManifest()) !== expected)
+    throw new Error("A publicação ativa mudou durante a preparação.");
 }
 
 async function verifiedFile(url, file, bytes, sha) {
@@ -72,7 +77,61 @@ async function loadActive(manifest, directory = site) {
       throw new Error("O bootstrap precisa corresponder à versão ativa.");
   }
   await readIndex(indexFile, base.manifest.version);
+  if (manifest.integral) {
+    const extension = manifest.integral;
+    if (extension.blocks !== "integral/" || extension.manifest !== "integral/" + extension.sha256 + ".json" ||
+        extension.bytes > 2 * 1024 * 1024)
+      throw new Error("Endereço de extensão inválido.");
+    await mkdir(join(directory, "integral"), { recursive: true });
+    await verifiedFile(origin + extension.manifest, join(directory, extension.manifest), extension.bytes, extension.sha256);
+    const m = await json(join(directory, extension.manifest));
+    const { verifyIntegral } = await import("./integral-blocks.mjs");
+    await verifyIntegral(m, base, validated.sha256, async part => {
+      const hash = relative(part.sha256, /^[a-f0-9]{64}$/);
+      if (part.bytes > 128 * 1024) throw new Error("Bloco integral acima do limite.");
+      const target = join(directory, "integral", hash);
+      await verifiedFile(origin + "integral/" + hash, target, part.bytes, hash);
+      return readFile(target);
+    });
+  }
   return { file, indexFile, validated };
+}
+
+async function copyIntegral(manifest, from, to) {
+  if (!manifest.integral) return;
+  await mkdir(join(to, "integral"), { recursive: true });
+  const index = await json(join(from, manifest.integral.manifest));
+  for (const path of [manifest.integral.manifest, ...[...index.resources, index.references].map(part => "integral/" + part.sha256)]) {
+    await copyFile(join(from, path), join(to, path));
+  }
+}
+
+async function preserveHistory(current, directory, source) {
+  const identity = manifest => JSON.stringify([manifest.package, manifest.incremental, manifest.integral]);
+  const loaded = new Set([identity(current)]);
+  const visited = new Set();
+  let pointer = current.previous;
+  while (pointer) {
+    const name = relative(pointer, /^(?:previous\.json|history\/[a-f0-9]{64}\.json)$/);
+    if (visited.has(name) || visited.size >= 16) throw new Error("Cadeia de histórico inválida.");
+    visited.add(name);
+    const bytes = source ? await readFile(join(source, name)) :
+      Buffer.from(await (await fetchCatalogBlob(origin + name, 128 * 1024)).arrayBuffer());
+    if (name.startsWith("history/") && digest(bytes) !== name.slice(8, -5))
+      throw new Error("Manifesto de histórico corrompido.");
+    const previous = JSON.parse(bytes);
+    if (!loaded.has(identity(previous))) {
+      if (source) {
+        for (const item of [previous.package, previous.incremental])
+          await copyFile(join(source, item.url), join(directory, item.url));
+        await copyIntegral(previous, source, directory);
+      } else await loadActive(previous, directory);
+      loaded.add(identity(previous));
+    }
+    if (name.startsWith("history/")) await mkdir(join(directory, "history"), { recursive: true });
+    await writeFile(join(directory, name), bytes);
+    pointer = previous.previous;
+  }
 }
 
 async function attachIndex(manifest, indexFile) {
@@ -133,9 +192,10 @@ async function writeSite(current, previous) {
     current.previous = "previous.json";
     await writeFile(join(site, "previous.json"), JSON.stringify(previous) + "\n");
   }
-  await writeFile(join(site, "manifest.json"), JSON.stringify(current) + "\n");
   await writeFile(join(site, ".nojekyll"), "");
   await writeFile(join(site, "index.html"), landing);
+  await writeFile(join(site, "manifest.json"), JSON.stringify(current) + "\n");
+  await output("integral_sha", current.integral?.sha256 ?? "");
   await output("publish", "true");
   await output("version", current.catalog.version);
   await output("package_sha", current.package.sha256);
@@ -147,67 +207,65 @@ async function saveRollback(current, base) {
   await mkdir(folder, { recursive: true });
   await copyFile(base.file, join(folder, current.package.url));
   if (current.incremental) await copyFile(base.indexFile, join(folder, current.incremental.url));
-  if (current.previous) {
-    const previous = await remoteJson(relative(current.previous, /^previous\.json$/));
-    await loadActive(previous, folder);
-    await writeFile(join(folder, "previous.json"), JSON.stringify(previous) + "\n");
-  }
-  await writeFile(join(folder, "manifest.json"), JSON.stringify(current) + "\n");
+  await copyIntegral(current, site, folder);
+  await preserveHistory(current, folder, site);
+  await copyFile(join(work, "active-manifest.json"), join(folder, "manifest.json"));
   await writeFile(join(folder, "index.html"), landing);
   await writeFile(join(folder, ".nojekyll"), "");
 }
 
 async function stageRelease(next, current, currentWithIndex, base) {
+  await assertActive(digest(await readFile(join(work, "active-manifest.json"))));
   await writeFile(join(work, "release.json"), JSON.stringify(next));
+  await preserveHistory(current, site);
   await saveRollback(current, base);
   await writeSite(next, currentWithIndex);
   await output("release", "true");
 }
 
-async function prepare() {
-  if (!["bootstrap", "update", "rollback"].includes(mode)) throw new Error("Modo inválido.");
+async function plan() {
   await mkdir(work, { recursive: true });
+  const data = await activeManifest();
+  const current = JSON.parse(data);
+  validatePublication(current, origin + "manifest.json");
+  if (!current.integral || !current.incremental) throw new Error("A manutenção requer uma publicação integral ativa.");
+  await writeFile(join(work, "active-manifest.json"), data);
+  await output("active_sha", digest(data));
+  if (process.env.MAINTENANCE_MODE === "verify") return;
+  const source = await sourceMeta();
+  const newer = Date.parse(source.updated_at) > Date.parse(current.catalog.sourceDate);
+  if (newer) await writeFile(join(work, "source.json"), JSON.stringify(source));
+  await output("refresh", newer ? "true" : "false");
+}
+
+async function activeState() {
+    const current = await json(join(work, "active-manifest.json"));
+    const durable = join(work, "integral-active-state");
+    const saved = await json(join(durable, "pointer.json"));
+    if (saved.integralSha256 !== current.integral.sha256 ||
+        !/^[a-f0-9]{64}-integral-state.json.gz$/.test(saved.state))
+      throw new Error("Estado durável incompatível com a publicação ativa.");
+    const reuse = join(durable, saved.state);
+    const coverage = join(durable, "coverage.json");
+    const proof = await json(coverage);
+    if (proof.catalogSha256 !== current.package.sha256) throw new Error("Evidência de cobertura incompatível.");
+    const { readState } = await import("./integral-rows.mjs");
+    await readState(reuse, current.package.sha256);
+    return { current, reuse, coverage };
+}
+
+async function prepare() {
   await mkdir(site, { recursive: true });
-  const current = await remoteJson("manifest.json");
-  const preparedBase = mode === "update" && preparedCorrection.bases.find(base => base.version === current.catalog.version);
-  const source = mode === "update" && !preparedBase ? await sourceMeta() : null;
-  if (source && Date.parse(source.updated_at) <= Date.parse(current.catalog.sourceDate)) {
-    console.log("O manifesto publicado já corresponde ao snapshot.");
-    await output("publish", "false");
-    return;
-  }
+  const { current, reuse, coverage } = await activeState();
+  await assertActive(digest(await readFile(join(work, "active-manifest.json"))));
+  const source = await json(join(work, "source.json"));
   const base = await loadActive(current);
   const currentWithIndex = await attachIndex(current, base.indexFile);
-  if (preparedBase) {
-    const { publication: next, archive, index } = await restorePreparedCorrection(base, preparedBase, preparedCorrection.additionalProvisionalUrls);
-    validatePublication(next, origin + "manifest.json");
-    const packageFile = relative(next.package.url, /^full-[a-f0-9]+-[a-f0-9]{12}\.atrade$/);
-    const indexFile = relative(next.incremental.url, /^full-[a-f0-9]+-[a-f0-9]{12}-references\.json\.gz$/);
-    await writeFile(join(site, packageFile), archive);
-    await writeFile(join(site, indexFile), index);
-    await stageRelease(next, current, currentWithIndex, base);
-    return;
-  }
-  if (mode === "bootstrap") {
-    await saveRollback(current, base);
-    if (current.previous) {
-      const old = await remoteJson(relative(current.previous, /^previous\.json$/));
-      const saved = await loadActive(old);
-      await writeSite(currentWithIndex, await attachIndex(old, saved.indexFile));
-    } else await writeSite(currentWithIndex);
-    return;
-  }
-  if (mode === "rollback") {
-    await saveRollback(current, base);
-    const old = await remoteJson(relative(current.previous, /^previous\.json$/));
-    const saved = await loadActive(old);
-    await writeSite({ ...await attachIndex(old, saved.indexFile), rollbackFrom: current.catalog.version }, currentWithIndex);
-    return;
-  }
   const dump = await downloadSnapshot(source);
   node("catalog.ts", "--full", "--input", dump, "--input-is-all-cards", "--source-date", source.updated_at,
     "--cache-dir", join(work, "checkpoints"), "--out", candidate, "--base", base.file,
-    "--base-sha", base.validated.sha256, "--base-index", base.indexFile);
+    "--base-sha", base.validated.sha256, "--base-index", base.indexFile,
+    ...(coverage ? ["--integral-update", "--coverage-carry", coverage] : []));
   if (!(await json(join(candidate, "result.json"))).changed) {
     console.log("Snapshot sem alterações relevantes para o scanner.");
     await output("publish", "false");
@@ -227,7 +285,30 @@ async function prepare() {
   validatePublication(manifest, origin + "manifest.json");
   const indexFile = join(candidate, "references.json.gz");
   await readIndex(indexFile, catalog.version);
-  const next = await attachIndex(manifest, indexFile);
+  let next = await attachIndex(manifest, indexFile);
+  {
+    const localStage = join(work, "integral-stage");
+    const publicationFile = join(candidate, "publication.json");
+    await writeFile(publicationFile, JSON.stringify(next));
+    const proof = await json(join(candidate, "coverage-carry.json"));
+    const coverageFile = join(candidate, "coverage-bound.json");
+    await writeFile(coverageFile, JSON.stringify({ ...proof, catalogSha256: sha256 }));
+    const { prepareLocalIntegral, verifyLocalIntegral } = await import("./integral-stage.mjs");
+    const run = await prepareLocalIntegral({ publicationFile, packageFile: file, referencesFile: indexFile,
+      destination: localStage, cache: join(work, "checkpoints"), caches: [join(work, "checkpoints/reference-images")],
+      reuse, coverageFile, maxNew: 64 });
+    await verifyLocalIntegral(localStage);
+    const result = await json(join(localStage, "manifest.json"));
+    next = { ...next, integral: result.integral };
+    await copyIntegral(next, localStage, site);
+    const stateDir = join(work, "integral-next-state");
+    await mkdir(stateDir, { recursive: true });
+    await copyFile(run.state.file, join(stateDir, basename(run.state.file)));
+    await copyFile(coverageFile, join(stateDir, "coverage.json"));
+    await writeFile(join(stateDir, "pointer.json"), JSON.stringify({
+      integralSha256: next.integral.sha256, state: basename(run.state.file),
+    }));
+  }
   await stageRelease(next, current, currentWithIndex, base);
 }
 
@@ -255,12 +336,13 @@ async function verify() {
     version: process.env.EXPECTED_CATALOG_VERSION,
     packageSha: process.env.EXPECTED_PACKAGE_SHA,
     indexSha: process.env.EXPECTED_INDEX_SHA,
+    integralSha: process.env.EXPECTED_INTEGRAL_SHA || undefined,
   };
   for (let attempt = 0; attempt < 12; attempt++) {
     try {
-      const live = await remoteJson("manifest.json");
+      const live = JSON.parse(await activeManifest());
       if (live.catalog.version !== expected.version || live.package.sha256 !== expected.packageSha ||
-          live.incremental?.sha256 !== expected.indexSha)
+          live.incremental?.sha256 !== expected.indexSha || live.integral?.sha256 !== expected.integralSha)
         throw new Error("A publicação ainda não propagou.");
       const publication = validatePublication(live, origin + "manifest.json");
       if (!publication.url.startsWith(origin)) throw new Error("O pacote deve permanecer no Pages.");
@@ -271,7 +353,8 @@ async function verify() {
         const cors = response.headers.get("access-control-allow-origin");
         if (!response.ok || !["*", atrade].includes(cors)) throw new Error("O Pages não confirmou CORS.");
       }
-      for (const file of [live.package, live.incremental]) {
+      if (live.integral) await loadActive(live, await mkdtemp(join(tmpdir(), "atrade-published-")));
+      for (const file of live.integral ? [] : [live.package, live.incremental]) {
         const url = origin + file.url;
         const response = await fetch(url, { headers: { Origin: atrade }, redirect: "error",
           signal: AbortSignal.timeout(120000), cache: "no-store" });
@@ -290,10 +373,67 @@ async function verify() {
   }
 }
 
+async function integralLocal() {
+  if (process.env.GITHUB_ACTIONS) throw new Error("A preparação integral permanece local neste marco.");
+  const { values } = parseArgs({
+    args: process.argv.slice(3),
+    options: {
+      "catalog-dir": { type: "string" },
+      publication: { type: "string" },
+      package: { type: "string" },
+      references: { type: "string" },
+      destination: { type: "string" },
+      cache: { type: "string", default: ".work/integral-cache" },
+      "jpeg-cache": { type: "string", multiple: true, default: [] },
+      reuse: { type: "string" },
+      coverage: { type: "string" },
+      "max-new": { type: "string", default: "64" },
+    },
+  });
+  if (!values.destination) throw new Error("Informe --destination para a preparação local.");
+  const integral = await import("./integral-stage.mjs");
+  if (mode === "integral-local-verify") return console.log((await integral.verifyLocalIntegral(values.destination)).version);
+  if (mode === "integral-local-rollback") return console.log(await integral.rollbackLocalIntegral(values.destination));
+  if (mode === "integral-local-prune") return console.log(JSON.stringify(await integral.pruneLocalIntegral(values.destination)));
+  if (mode !== "integral-local") throw new Error("Modo integral local inválido.");
+
+  let { publication, package: packageFile, references } = values;
+  const cache = resolve(values.cache);
+  if (values["catalog-dir"]) {
+    if (publication || packageFile || references) throw new Error("Use --catalog-dir ou os três arquivos já preparados.");
+    const dir = resolve(values["catalog-dir"]);
+    const catalog = await json(join(dir, "manifest.json"));
+    await mkdir(cache, { recursive: true });
+    packageFile = join(cache, catalog.version + ".atrade");
+    node("package-catalog.ts", dir, "--out", packageFile);
+    const bytes = await readFile(packageFile);
+    const sha256 = digest(bytes);
+    publication = join(cache, catalog.version + "-" + sha256.slice(0, 12) + ".publication.json");
+    await writeFile(publication, JSON.stringify({ format: 1, engine: catalog.engine, catalog, package: {
+      url: catalog.version + "-" + sha256.slice(0, 12) + ".atrade", bytes: bytes.length, sha256,
+    } }));
+    references = join(dir, "references.json.gz");
+  }
+  if (!publication || !packageFile || !references) {
+    throw new Error("Informe --catalog-dir ou --publication, --package e --references.");
+  }
+  const result = await integral.prepareLocalIntegral({
+    publicationFile: publication, packageFile, referencesFile: references, destination: values.destination,
+    cache, caches: values["jpeg-cache"], reuse: values.reuse && resolve(values.reuse), maxNew: Number(values["max-new"]),
+    coverageFile: values.coverage,
+  });
+  console.log(JSON.stringify(result));
+}
+
 try {
   if (mode === "release") await release();
   else if (mode === "verify") await verify();
-  else await prepare();
+  else if (mode === "plan") await plan();
+  else if (mode === "verify-state") { await activeState(); console.log("Recibos incrementais e versão ativa conferidos."); }
+  else if (mode === "predeploy") await assertActive(relative(process.env.EXPECTED_ACTIVE_SHA, /^[a-f0-9]{64}$/));
+  else if (mode.startsWith("integral-local")) await integralLocal();
+  else if (mode === "update") await prepare();
+  else throw new Error("Modo inválido.");
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import pathlib
 import re
 import sys
 import time
@@ -44,14 +45,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(NoRedirect())
 
 
-def request(path, token, accept):
+def request(path, token, accept, method="GET", data=None, content_type="application/json", origin=API):
     headers = {
         "Authorization": "Bearer " + token,
         "Accept": accept,
         "Cache-Control": "no-cache, no-store",
         "X-GitHub-Api-Version": "2026-03-10",
+        "Content-Type": content_type,
     }
-    return opener.open(urllib.request.Request(API + path, headers=headers), timeout=45)
+    return opener.open(urllib.request.Request(origin + path, data=data, headers=headers, method=method), timeout=45)
 
 
 def api_json(path, token):
@@ -76,7 +78,7 @@ def verify_remote(get, run_sha, phase):
     verify_environment(get, "github-pages")
     if phase == "promote":
         require(main["protected"] is True, "A branch que acessa o estado privado precisa estar protegida.")
-        verify_environment(get, "scanner-state-read")
+        verify_environment(get, "scanner-state")
     if get(f"/actions/workflows/{FROZEN_WORKFLOW}")["state"] != "disabled_manually":
         old = get(f"/actions/workflows/{FROZEN_WORKFLOW}/runs?head_sha={OLD_FROZEN_SHA}&per_page=100")
         require(old["total_count"] == len(old["workflow_runs"]) and old["total_count"] >= 3,
@@ -142,15 +144,151 @@ def download_private_asset(asset_id, token):
     return opener.open(url, timeout=45)
 
 
+def private_write(path, token, method, data=None):
+    body = json.dumps(data).encode() if data is not None else None
+    with request(PRIVATE + path, token, "application/vnd.github+json", method, body) as response:
+        return json.load(response) if response.status != 204 else None
+
+
+def upload_private(release_id, name, data, token):
+    require(re.fullmatch(r"[a-z0-9.-]+", name), "Nome de ativo privado inválido.")
+    path = f"{PRIVATE}/releases/{release_id}/assets?name={name}"
+    with request(path, token, "application/vnd.github+json", "POST", data, "application/octet-stream",
+                 "https://uploads.github.com") as response:
+        asset = json.load(response)
+    require(asset["name"] == name and asset["state"] == "uploaded" and asset["size"] == len(data) and
+            asset["digest"] == "sha256:" + hashlib.sha256(data).hexdigest(), "Ativo privado gravado diverge.")
+    return asset
+
+
+def verify_write(token):
+    with request(PRIVATE, token, "application/vnd.github+json") as response:
+        repository = json.load(response)
+        expires = response.headers.get("GitHub-Authentication-Token-Expiration")
+    require(repository["private"] is True and repository["full_name"] == "LideDevelop/ATRADE-Catalog-State",
+            "Repositório de estado incompatível.")
+    require(expires, "O GitHub não informou o vencimento do PAT.")
+    expiry = datetime.fromisoformat(expires.replace(" UTC", "+00:00"))
+    require(expiry > datetime.now(timezone.utc), "Credencial privada vencida.")
+    print("Vencimento do PAT (UTC): " + expiry.astimezone(timezone.utc).isoformat())
+    tag = f"scanner-state-check-{int(os.environ['GITHUB_RUN_ID'])}"
+    draft = private_write("/releases", token, "POST", {"tag_name": tag, "target_commitish": "main", "draft": True})
+    release_path = f"/releases/{int(draft['id'])}"
+    try:
+        require(draft["draft"] is True and draft["tag_name"] == tag, "Rascunho de verificação incompatível.")
+        data = b"ATRADE state permission check\n"
+        asset = upload_private(draft["id"], "permission-check.txt", data, token)
+        with download_private_asset(int(asset["id"]), token) as response:
+            require(response.read(len(data) + 1) == data, "A leitura do ativo de verificação divergiu.")
+    finally:
+        private_write(release_path, token, "DELETE")
+    print("Escrita, leitura e limpeza de rascunho verificadas no estado privado.")
+
+
+def lookup_state(tag, token, missing_ok=False):
+    try:
+        return api_json(f"{PRIVATE}/releases/tags/{tag}", token)
+    except urllib.error.HTTPError as error:
+        if error.code == 404 and missing_ok:
+            return None
+        raise
+
+
+def state_contents(release, integral, package, token):
+    tag = "integral-" + integral
+    require(release["tag_name"] == tag and release["immutable"] is True and release["draft"] is False,
+            "A release do índice ativo precisa estar selada.")
+    assets = {item["name"]: item for item in release["assets"]}
+    state_names = [name for name in assets if re.fullmatch(r"[a-f0-9]{64}-integral-state\.json\.gz", name)]
+    require(len(release["assets"]) == len(assets) == 3 and len(state_names) == 1 and
+            {"pointer.json", "coverage.json"} <= assets.keys(), "Arquivo ou inventário do estado incompatível.")
+    contents = {}
+    for name, item in assets.items():
+        size = item["size"]
+        digest = item["digest"]
+        limit = 64 * 1024 * 1024 if name == state_names[0] else 2 * 1024 * 1024
+        require(0 < size <= limit and re.fullmatch(r"sha256:[a-f0-9]{64}", digest or "") and
+                item["state"] == "uploaded", "Metadados do estado fora dos limites.")
+        with download_private_asset(int(item["id"]), token) as response:
+            data = response.read(size + 1)
+        require(len(data) == size and digest == "sha256:" + hashlib.sha256(data).hexdigest(),
+                "Bytes do estado privado incompatíveis.")
+        contents[name] = data
+    validate_state_contents(contents, integral, package)
+    return contents
+
+
+def validate_state_contents(contents, integral, package):
+    pointer = json.loads(contents["pointer.json"])
+    name = pointer["state"]
+    require(re.fullmatch(r"[a-f0-9]{64}-integral-state\.json\.gz", name) and
+            set(contents) == {name, "pointer.json", "coverage.json"} and
+            pointer["integralSha256"] == integral and
+            hashlib.sha256(contents[name]).hexdigest() == name[:64] and
+            json.loads(contents["coverage.json"])["catalogSha256"] == package, "Vínculo do estado incompatível.")
+
+
+def seal_state(token, directory):
+    live = json.loads(pathlib.Path(".work/release.json").read_bytes())
+    integral, package = live["integral"]["sha256"], live["package"]["sha256"]
+    require(all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (integral, package)), "Identidade inválida.")
+    names = list(directory.iterdir())
+    require(len(names) == 3 and all(path.is_file() and path.stat().st_size <= 64 * 1024 * 1024 for path in names),
+            "Inventário local privado incompatível.")
+    contents = {path.name: path.read_bytes() for path in names}
+    validate_state_contents(contents, integral, package)
+    tag = "integral-" + integral
+    existing = lookup_state(tag, token, missing_ok=True)
+    if existing:
+        require(contents == state_contents(existing, integral, package, token), "O selo existente tem bytes distintos.")
+        return
+    draft = private_write("/releases", token, "POST", {"tag_name": tag, "target_commitish": "main", "draft": True})
+    path = f"/releases/{int(draft['id'])}"
+    require(draft["draft"] is True and draft["tag_name"] == tag, "Rascunho do estado incompatível.")
+    try:
+        for name, data in contents.items():
+            upload_private(draft["id"], name, data, token)
+    except Exception:
+        private_write(path, token, "DELETE")
+        raise
+    release = private_write(path, token, "PATCH", {"draft": False})
+    require(contents == state_contents(release, integral, package, token), "O estado relido diverge do selo.")
+    print("Estado incremental selado e relido.")
+
+
 def main(job):
+    if job in ("state", "load-state", "seal-state"):
+        token = os.environ.get("STATE_TOKEN")
+        require(token, "O secret do ambiente scanner-state está ausente.")
     if job == "state":
-        token = os.environ["STATE_TOKEN"]
         repository = api_json(PRIVATE, token)
         release = api_json(f"{PRIVATE}/releases/tags/integral-{INTEGRAL}", token)
         verify_state_release(repository, release, lambda asset_id: download_private_asset(asset_id, token))
+        verify_write(token)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print(f"checked_at={int(time.time())}", file=output)
         print("Release privada, inventário e vínculo com o candidato conferidos.")
+        return
+    if job == "load-state":
+        directory = pathlib.Path(".work/integral-active-state")
+        live = json.loads(pathlib.Path(".work/active-manifest.json").read_bytes())
+        integral, package = live["integral"]["sha256"], live["package"]["sha256"]
+        require(all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (integral, package)), "Identidade inválida.")
+        data = state_contents(lookup_state("integral-" + integral, token), integral, package, token)
+        directory.mkdir(parents=True, exist_ok=False)
+        for name, value in data.items():
+            (directory / name).write_bytes(value)
+        return
+    if job == "seal-state":
+        seal_state(token, pathlib.Path(".work/integral-next-state"))
+        return
+    if job == "storage":
+        listing = api_json(f"{PUBLIC}/actions/artifacts?per_page=100", os.environ["GH_TOKEN"])
+        require(listing["total_count"] == len(listing["artifacts"]), "Inventário de armazenamento incompleto.")
+        used = sum(a["size_in_bytes"] for a in listing["artifacts"] if not a["expired"])
+        reserve = sum(file.stat().st_size + 4096 for name in ("site", "rollback-site")
+                      for file in pathlib.Path(name).rglob("*") if file.is_file())
+        require(used + reserve + 2_000_000 <= 500_000_000, "Aguarde a expiração dos artefatos do Pages.")
         return
 
     require(job in ("preflight", "deploy"), "Verificação desconhecida.")
@@ -178,5 +316,7 @@ if __name__ == "__main__":
         main(sys.argv[1])
     except GateError as error:
         sys.exit(f"Publicação bloqueada. {error}")
+    except urllib.error.HTTPError as error:
+        sys.exit(f"Publicação bloqueada. API retornou HTTP {error.code} durante a verificação.")
     except Exception:
         sys.exit("Publicação bloqueada. Falha ao consultar ou validar os dados esperados.")

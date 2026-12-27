@@ -1,0 +1,150 @@
+name: Manutenção incremental do catálogo integral
+run-name: Catálogo ${{ inputs.request_id || 'manutenção agendada' }}
+on:
+  schedule:
+    - cron: '23 14 * * 1'
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Identificador UUID da solicitação
+        type: string
+        required: true
+      mode:
+        type: choice
+        options: [update, verify]
+        default: update
+concurrency:
+  group: scanner-catalog
+  cancel-in-progress: false
+permissions: {}
+env:
+  PHASE: promote
+  MAINTENANCE_MODE: ${{ inputs.mode || 'update' }}
+  PYTHONOPTIMIZE: '0'
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' &&
+      !github.event.repository.private && github.run_attempt == '1' &&
+      ((github.event_name == 'workflow_dispatch' && (inputs.mode == 'update' ||
+        (inputs.mode == 'verify' && github.actor == 'LideDevelop'))) ||
+       (github.event_name == 'schedule' && vars.ATRADE_CATALOG_MAINTENANCE_ENABLED == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment:
+      name: scanner-state
+      deployment: false
+    permissions:
+      contents: write
+      actions: read
+      pages: read
+    outputs:
+      publish: ${{ steps.prepare.outputs.publish }}
+      active_sha: ${{ steps.plan.outputs.active_sha }}
+      version: ${{ steps.prepare.outputs.version }}
+      package_sha: ${{ steps.prepare.outputs.package_sha }}
+      index_sha: ${{ steps.prepare.outputs.index_sha }}
+      integral_sha: ${{ steps.prepare.outputs.integral_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.19.0'
+      - name: Conferir execução e buscar versão do snapshot
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$REQUEST_ID" =~ ^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$ ]]
+          fi
+          python3 bin/pages-publication-gate.py preflight
+          node --experimental-transform-types bin/publish.mjs plan
+      - name: Ler estado integral ativo
+        if: inputs.mode == 'verify' || steps.plan.outputs.refresh == 'true'
+        env:
+          STATE_TOKEN: ${{ secrets.ATRADE_STATE_RW_TOKEN }}
+        run: python3 bin/pages-publication-gate.py load-state
+      - name: Instalar a dependência fixada
+        if: inputs.mode == 'verify' || steps.plan.outputs.refresh == 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Conferir recibos sem gerar catálogo
+        if: inputs.mode == 'verify'
+        run: node --experimental-transform-types bin/publish.mjs verify-state
+      - name: Detectar e gerar candidato
+        if: steps.plan.outputs.refresh == 'true'
+        id: prepare
+        run: node --experimental-transform-types bin/publish.mjs update
+      - name: Sem alterações
+        if: env.MAINTENANCE_MODE == 'update' && steps.prepare.outputs.publish != 'true'
+        run: echo 'O catálogo ativo já corresponde aos dados detectados.'
+      - name: Conferir espaço para publicação e reversão
+        if: steps.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 bin/pages-publication-gate.py storage
+      - name: Selar estado integral para a próxima execução
+        if: steps.prepare.outputs.publish == 'true'
+        env:
+          STATE_TOKEN: ${{ secrets.ATRADE_STATE_RW_TOKEN }}
+        run: python3 bin/pages-publication-gate.py seal-state
+      - name: Validar e publicar pacote imutável
+        if: steps.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-transform-types bin/publish.mjs release
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        if: steps.prepare.outputs.publish == 'true'
+        with:
+          path: site
+          retention-days: 1
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        if: steps.prepare.outputs.publish == 'true'
+        with:
+          name: previous-pages
+          path: rollback-site
+          retention-days: 1
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: github-pages
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.19.0'
+      - name: Reconferir a publicação ativa
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_ACTIVE_SHA: ${{ needs.prepare.outputs.active_sha }}
+        run: |
+          python3 bin/pages-publication-gate.py preflight
+          node --experimental-transform-types bin/publish.mjs predeploy
+      - name: Publicar no Pages
+        id: pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+      - name: Verificar publicação
+        id: verify
+        env:
+          EXPECTED_CATALOG_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_PACKAGE_SHA: ${{ needs.prepare.outputs.package_sha }}
+          EXPECTED_INDEX_SHA: ${{ needs.prepare.outputs.index_sha }}
+          EXPECTED_INTEGRAL_SHA: ${{ needs.prepare.outputs.integral_sha }}
+        run: node --experimental-transform-types bin/publish.mjs verify
+      - name: Restaurar a publicação anterior em caso de falha
+        if: failure() && steps.pages.outcome != 'skipped'
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: previous-pages
