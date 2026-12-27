@@ -1,0 +1,128 @@
+name: Publicação protegida do catálogo Marco 5.2
+run-name: Catálogo protegido ${{ inputs.phase }}
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        required: true
+        options: [promote, rollback]
+      expected_active_sha:
+        description: SHA-256 atual do manifesto público
+        type: string
+        required: true
+concurrency:
+  group: scanner-catalog
+  cancel-in-progress: false
+permissions: {}
+env:
+  PHASE: ${{ inputs.phase }}
+  EXPECTED_ACTIVE_SHA: ${{ inputs.expected_active_sha }}
+  ARTIFACT_NAME: pages-${{ github.run_id }}-${{ github.run_attempt }}
+  PYTHONOPTIMIZE: '0'
+jobs:
+  prepare:
+    if: github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' && github.actor == 'LideDevelop' && github.run_attempt == '1' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+      pages: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Conferir configuração remota
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 bin/pages-publication-gate.py preflight
+      - name: Montar e conferir todos os ativos públicos
+        run: python3 bin/frozen-pages.py "$PHASE" prepare
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        id: upload
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: site
+          retention-days: 1
+  state:
+    needs: prepare
+    if: inputs.phase == 'promote' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: scanner-state-read
+      deployment: false
+    permissions:
+      contents: read
+    outputs:
+      checked_at: ${{ steps.state.outputs.checked_at }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exigir configuração da GitHub App
+        env:
+          APP_CLIENT_ID: ${{ vars.ATRADE_STATE_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.ATRADE_STATE_APP_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$APP_CLIENT_ID" || -z "$APP_PRIVATE_KEY" ]]; then
+            echo 'A GitHub App do estado privado ainda não foi configurada.'
+            exit 1
+          fi
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+        id: token
+        with:
+          client-id: ${{ vars.ATRADE_STATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ATRADE_STATE_APP_PRIVATE_KEY }}
+          owner: LideDevelop
+          repositories: ATRADE-Catalog-State
+          permission-contents: read
+      - name: Conferir release privada imutável e seus três ativos
+        id: state
+        env:
+          STATE_TOKEN: ${{ steps.token.outputs.token }}
+        run: python3 bin/pages-publication-gate.py state
+  deploy:
+    needs: [prepare, state]
+    if: >-
+      ${{ !cancelled() && github.run_attempt == '1' && needs.prepare.result == 'success' &&
+      ((inputs.phase == 'promote' && needs.state.result == 'success') ||
+       (inputs.phase == 'rollback' && needs.state.result == 'skipped')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: github-pages
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Reconferir execução, artefato e ponteiro imediatamente antes da troca
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
+          STATE_CHECKED_AT: ${{ needs.state.outputs.checked_at }}
+        run: |
+          python3 bin/pages-publication-gate.py deploy
+          python3 bin/frozen-pages.py "$PHASE" predeploy
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: ${{ env.ARTIFACT_NAME }}
+  verify:
+    needs: deploy
+    if: github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 bin/frozen-pages.py "$PHASE" verify
