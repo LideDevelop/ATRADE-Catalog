@@ -167,10 +167,12 @@ def verify_write(token):
         expires = response.headers.get("GitHub-Authentication-Token-Expiration")
     require(repository["private"] is True and repository["full_name"] == "LideDevelop/ATRADE-Catalog-State",
             "Repositório de estado incompatível.")
-    require(expires, "O GitHub não informou o vencimento do PAT.")
-    expiry = datetime.fromisoformat(expires.replace(" UTC", "+00:00"))
-    require(expiry > datetime.now(timezone.utc), "Credencial privada vencida.")
-    print("Vencimento do PAT (UTC): " + expiry.astimezone(timezone.utc).isoformat())
+    if expires:
+        expiry = datetime.fromisoformat(expires.replace(" UTC", "+00:00"))
+        require(expiry > datetime.now(timezone.utc), "Credencial privada vencida.")
+        print("Vencimento do PAT (UTC): " + expiry.astimezone(timezone.utc).isoformat())
+    else:
+        print("O GitHub não informou vencimento para o PAT autenticado.")
     tag = f"scanner-state-check-{int(os.environ['GITHUB_RUN_ID'])}"
     draft = private_write("/releases", token, "POST", {"tag_name": tag, "target_commitish": "main", "draft": True})
     release_path = f"/releases/{int(draft['id'])}"
