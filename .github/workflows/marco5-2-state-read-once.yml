@@ -1,0 +1,154 @@
+name: Verificar leitura do estado privado no Marco 5.2
+
+on:
+  push:
+    branches: [marco5-2-state-read-once]
+    paths: [.github/workflows/marco5-2-state-read-once.yml]
+
+permissions: {}
+
+jobs:
+  read-state:
+    if: github.repository == 'LideDevelop/ATRADE-Catalog' && !github.event.repository.private && github.actor == 'LideDevelop' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Conferir release e recibos em memória
+        env:
+          STATE_REPOSITORY: ${{ vars.ATRADE_INTEGRAL_STATE_REPOSITORY }}
+          STATE_TOKEN: ${{ secrets.ATRADE_INTEGRAL_STATE_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { gunzipSync } from "node:zlib";
+
+          const repository = "LideDevelop/ATRADE-Catalog-State";
+          const api = "https://api.github.com";
+          const base = `${api}/repos/${repository}`;
+          const integral = "93c59eb91b266c28fffd6d6907546b16c8d10b984ec9f6facde07b290b7aa104";
+          const catalog = "55b43262ff50de7da2144e412664bad2f272212cff16a7d29b10c029e0c70672";
+          const tag = `integral-${integral}`;
+          const stateHash = "b42456c99db0890b7d96295ab50f041c112b452bcdce022ee8d825b77b056321";
+          const stateName = `${stateHash}-integral-state.json.gz`;
+          const expected = new Map([
+            ["pointer.json", [183, "5db73667dcc967dd8d028d19fafa7ba21976c767e329f4bd359af5c4120e5fab"]],
+            ["coverage.json", [680947, "d36d6a04c4c68284060900b7b0c6a44e640ee9f05ab9de570d13f163a745320f"]],
+            [stateName, [23521357, stateHash]],
+          ]);
+          const sha = value => createHash("sha256").update(value).digest("hex");
+          const parse = bytes => JSON.parse(bytes.toString("utf8"));
+          class CheckFailure extends Error {}
+          const ensure = (condition, message) => { if (!condition) throw new CheckFailure(message); };
+          const digestPattern = /^[a-f0-9]{64}$/;
+
+          function validateState(payload) {
+            const pointer = parse(payload.get("pointer.json"));
+            const coverage = parse(payload.get("coverage.json"));
+            const raw = gunzipSync(payload.get(stateName), { maxOutputLength: 40000000 });
+            const state = parse(raw);
+            ensure(raw.length === 37636004, "unexpected unpacked size");
+            ensure(pointer.integralSha256 === integral && pointer.state === stateName, "pointer mismatch");
+            ensure(coverage.catalogSha256 === catalog && state.catalog === catalog, "catalog binding mismatch");
+            ensure(state.format === 1 && digestPattern.test(state.fingerprint), "invalid state format");
+            ensure(state.rows.length === 57064 && coverage.absent.length === 1459 &&
+              coverage.remapped.length === 32 && coverage.inherited.length === 177, "unexpected state counts");
+
+            const rows = new Map();
+            for (const { key, printing, source, jpegSha, data, seal } of state.rows) {
+              ensure(typeof key === "string" && !rows.has(key), "repeated or invalid receipt key");
+              ensure(sha(JSON.stringify({ key, printing, source, jpegSha, data })) === seal, "invalid receipt seal");
+              rows.set(key, { printing, source, jpegSha });
+            }
+            const archived = new Set();
+            for (const { key, printing, source, jpegSha } of [...coverage.absent, ...coverage.remapped]) {
+              const row = rows.get(key);
+              ensure(row && !archived.has(key) && row.printing === printing &&
+                row.source === source && row.jpegSha === jpegSha, "coverage receipt mismatch");
+              archived.add(key);
+            }
+            const indexed = rows.size - archived.size;
+            ensure(indexed === 55573, "indexed group count mismatch");
+            return { receipts: rows.size, archived: archived.size, indexed, unpackedBytes: raw.length };
+          }
+
+          function checkAsset(name, bytes) {
+            const [size, hash] = expected.get(name);
+            ensure(bytes.length === size && sha(bytes) === hash, "asset byte count or SHA-256 mismatch");
+          }
+
+          async function main() {
+            ensure(process.env.STATE_REPOSITORY === repository, "unexpected private repository");
+            const token = process.env.STATE_TOKEN;
+            ensure(token?.startsWith("github_pat_"), "fine-grained PAT missing or unexpected credential type");
+
+            const get = (url, accept = "application/vnd.github+json") =>
+              fetch(url, {
+                method: "GET",
+                headers: { Accept: accept, Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2026-03-10" },
+                redirect: "manual",
+                signal: AbortSignal.timeout(30000),
+              });
+
+            const metadata = await get(base);
+            ensure(metadata.status === 200, `private repository HTTP ${metadata.status}`);
+            const repo = await metadata.json();
+            ensure(repo.full_name === repository && repo.private === true && repo.visibility === "private", "repository privacy mismatch");
+            const rawExpiration = metadata.headers.get("github-authentication-token-expiration")?.trim();
+            const expiration = rawExpiration && Date.parse(rawExpiration.replace(" ", "T").replace(/ UTC$/, "Z").replace(/ ([+-]\d{4})$/, "$1"));
+            const expiresAt = Number.isFinite(expiration) ? new Date(expiration).toISOString() : null;
+            if (expiresAt) ensure(expiration > Date.now(), "reported PAT expiration is not in the future");
+
+            const other = await get(`${api}/repos/LideDevelop/Atrade`);
+            const restricted = await get(`${base}/actions/permissions`);
+            ensure([403, 404].includes(other.status), `other private repository HTTP ${other.status}`);
+            ensure([403, 404].includes(restricted.status), `private Actions administration HTTP ${restricted.status}`);
+            await other.body?.cancel();
+            await restricted.body?.cancel();
+
+            const response = await get(`${base}/releases/tags/${tag}`);
+            ensure(response.status === 200, `private release HTTP ${response.status}`);
+            const release = await response.json();
+            ensure(release.id === 499415176 && release.tag_name === tag &&
+              release.immutable === true && release.draft === false, "unexpected private release");
+            ensure(release.assets.length === expected.size, "unexpected asset count");
+
+            const payload = new Map();
+            for (const asset of release.assets) {
+              ensure(expected.has(asset.name) && !payload.has(asset.name) && Number.isSafeInteger(asset.id), "unexpected asset");
+              const [size, hash] = expected.get(asset.name);
+              ensure(asset.size === size && asset.digest === `sha256:${hash}` && asset.state === "uploaded", "asset metadata mismatch");
+              let downloaded = await get(`${base}/releases/assets/${asset.id}`, "application/octet-stream");
+              if ([301, 302, 303, 307, 308].includes(downloaded.status)) {
+                const signed = new URL(downloaded.headers.get("location"));
+                ensure(signed.origin === "https://release-assets.githubusercontent.com" ||
+                  signed.origin === "https://objects.githubusercontent.com", "unexpected asset redirect");
+                downloaded = await fetch(signed, { redirect: "error", signal: AbortSignal.timeout(90000) });
+              }
+              ensure(downloaded.status === 200, `release asset HTTP ${downloaded.status}`);
+              const bytes = Buffer.from(await downloaded.arrayBuffer());
+              checkAsset(asset.name, bytes);
+              payload.set(asset.name, bytes);
+            }
+            const state = validateState(payload);
+            const bytesRead = [...payload.values()].reduce((total, bytes) => total + bytes.length, 0);
+            console.log("MARCO52_RESULT " + JSON.stringify({
+              releaseId: release.id,
+              authenticated: true,
+              repositoryPrivate: true,
+              otherPrivateRepositoryStatus: other.status,
+              privateActionsAdministrationStatus: restricted.status,
+              expiresAt,
+              assetsVerified: payload.size,
+              bytesRead,
+              ...state,
+            }));
+          }
+
+          try {
+            await main();
+          } catch (error) {
+            const message = error instanceof CheckFailure ? error.message : "network or data validation failure";
+            console.error(`MARCO52_ERROR ${message}`);
+            process.exitCode = 1;
+          }
+          NODE
