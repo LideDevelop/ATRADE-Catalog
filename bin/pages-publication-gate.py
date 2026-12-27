@@ -78,7 +78,7 @@ def verify_remote(get, run_sha, phase):
     verify_environment(get, "github-pages")
     if phase == "promote":
         require(main["protected"] is True, "A branch que acessa o estado privado precisa estar protegida.")
-        verify_environment(get, "scanner-state")
+        verify_environment(get, "ATRADE_STATE_RW_TOKEN")
     if get(f"/actions/workflows/{FROZEN_WORKFLOW}")["state"] != "disabled_manually":
         old = get(f"/actions/workflows/{FROZEN_WORKFLOW}/runs?head_sha={OLD_FROZEN_SHA}&per_page=100")
         require(old["total_count"] == len(old["workflow_runs"]) and old["total_count"] >= 3,
@@ -259,7 +259,7 @@ def seal_state(token, directory):
 def main(job):
     if job in ("state", "load-state", "seal-state"):
         token = os.environ.get("STATE_TOKEN")
-        require(token, "O secret do ambiente scanner-state está ausente.")
+        require(token, "O secret ATRADE_STATE_RW_TOKEN do ambiente protegido está ausente.")
     if job == "state":
         repository = api_json(PRIVATE, token)
         release = api_json(f"{PRIVATE}/releases/tags/integral-{INTEGRAL}", token)

@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment:
-      name: scanner-state
+      name: ATRADE_STATE_RW_TOKEN
       deployment: false
     permissions:
       contents: write

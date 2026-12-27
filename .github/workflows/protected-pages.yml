@@ -6,7 +6,7 @@ on:
       phase:
         type: choice
         required: true
-        options: [promote, rollback]
+        options: [promote, rollback, verify-state]
       expected_active_sha:
         description: SHA-256 atual do manifesto público
         type: string
@@ -22,7 +22,7 @@ env:
   PYTHONOPTIMIZE: '0'
 jobs:
   prepare:
-    if: github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' && github.actor == 'LideDevelop' && github.run_attempt == '1' && !github.event.repository.private
+    if: inputs.phase != 'verify-state' && github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' && github.actor == 'LideDevelop' && github.run_attempt == '1' && !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
@@ -49,11 +49,15 @@ jobs:
           retention-days: 1
   state:
     needs: prepare
-    if: inputs.phase == 'promote' && github.run_attempt == '1'
+    if: >-
+      ${{ !cancelled() && github.repository == 'LideDevelop/ATRADE-Catalog' &&
+      github.ref == 'refs/heads/main' && github.actor == 'LideDevelop' &&
+      github.run_attempt == '1' && !github.event.repository.private &&
+      (inputs.phase == 'verify-state' || (inputs.phase == 'promote' && needs.prepare.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment:
-      name: scanner-state
+      name: ATRADE_STATE_RW_TOKEN
       deployment: false
     permissions:
       contents: read
