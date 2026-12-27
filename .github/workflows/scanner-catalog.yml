@@ -40,6 +40,10 @@ jobs:
           node-version: '22.19.0'
       - name: Instalar a dependência fixada
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Preservar publicação integral ativa
+        run: |
+          curl -fsS --max-time 20 -H 'Cache-Control: no-cache' https://lidedevelop.github.io/ATRADE-Catalog/manifest.json |
+            jq -e '.format == 1 and .integral == null' >/dev/null
       - name: Recuperar progresso de uma falha recente
         if: inputs.mode == 'update'
         env:

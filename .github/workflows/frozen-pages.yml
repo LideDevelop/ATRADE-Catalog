@@ -1,0 +1,53 @@
+name: Publicação controlada do catálogo Marco 5.2
+run-name: Catálogo integral Marco 5.2 ${{ inputs.phase }}
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        required: true
+        options: [stage, promote, rollback]
+concurrency:
+  group: scanner-catalog
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  prepare:
+    if: github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' && github.actor == 'LideDevelop' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PHASE: ${{ inputs.phase }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 bin/frozen-pages.py "$PHASE" prepare
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        with:
+          path: site
+          retention-days: 1
+  deploy:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: github-pages
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+  verify:
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PHASE: ${{ inputs.phase }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 bin/frozen-pages.py "$PHASE" verify
