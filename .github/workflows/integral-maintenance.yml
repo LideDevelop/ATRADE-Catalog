@@ -22,13 +22,37 @@ env:
   MAINTENANCE_MODE: ${{ inputs.mode || 'update' }}
   PYTHONOPTIMIZE: '0'
 jobs:
-  prepare:
+  calendar:
     if: >-
-      github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'schedule' && github.repository == 'LideDevelop/ATRADE-Catalog' &&
+      github.ref == 'refs/heads/main' && !github.event.repository.private &&
+      github.run_attempt == '1' && vars.ATRADE_CATALOG_MAINTENANCE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.calendar.outputs.due }}
+    steps:
+      - name: Conferir segunda-feira do ciclo quinzenal
+        id: calendar
+        shell: bash
+        run: |
+          # O ciclo usa semanas corridas em UTC para manter 14 dias na virada do ano.
+          first=$(date -u -d '2027-01-11 00:00:00' +%s)
+          elapsed=$(( $(date -u +%s) - first ))
+          due=false
+          if (( elapsed >= 0 && elapsed / 604800 % 2 == 0 )); then
+            due=true
+          fi
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: calendar
+    if: >-
+      !cancelled() && github.repository == 'LideDevelop/ATRADE-Catalog' && github.ref == 'refs/heads/main' &&
       !github.event.repository.private && github.run_attempt == '1' &&
       ((github.event_name == 'workflow_dispatch' && (inputs.mode == 'update' ||
         (inputs.mode == 'verify' && github.actor == 'LideDevelop'))) ||
-       (github.event_name == 'schedule' && vars.ATRADE_CATALOG_MAINTENANCE_ENABLED == 'true'))
+       (github.event_name == 'schedule' && needs.calendar.outputs.due == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment:
