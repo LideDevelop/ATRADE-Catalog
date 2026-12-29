@@ -67,7 +67,7 @@ export async function readState(file, catalog) {
   return byKey
 }
 
-export async function generateRows(base, references, { prior, caches, cache, maxNew, coverage }) {
+export async function generateRows(base, references, { prior, caches, cache, maxNew, coverage, reconciled = new Set() }) {
   const entries = [...base.groups]
   const rows = new Array(entries.length).fill(null)
   const counts = { sameSource: 0, sameJpeg: 0, resumed: 0, generated: 0, removed: 0, newGroup: 0, unindexed: 0 }
@@ -80,7 +80,7 @@ export async function generateRows(base, references, { prior, caches, cache, max
     const stamp = references.references[key]
     const indexed = art.some(Boolean)
     if (!indexed) {
-      if (stamp || before && !coverage?.absent.has(key)) blocked.push({ key, reason: 'indexed-group-lost' })
+      if (stamp || before && !coverage?.absent.has(key) && !reconciled.has(key)) blocked.push({ key, reason: 'indexed-group-lost' })
       counts.unindexed++
       continue
     }
@@ -142,7 +142,7 @@ export async function generateRows(base, references, { prior, caches, cache, max
     if (!known.has(key) && !base.groups.has(key)) blocked.push({ key, reason: 'orphan-reference' })
   }
   for (const [key, before] of prior) {
-    if (base.groups.has(key) || coverage?.remapped.has(key)) continue
+    if (base.groups.has(key) || coverage?.remapped.has(key) || reconciled.has(key)) continue
     if (base.printings.has(before.printing)) blocked.push({ key, reason: 'removed-group-printing-still-present' })
     else counts.removed++
   }

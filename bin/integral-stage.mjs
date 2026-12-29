@@ -122,6 +122,26 @@ function validateCoverage(evidence, base, sha, prior, references) {
   return { absent, remapped }
 }
 
+function validateTransitions(transitions, base, prior, references) {
+  const covered = new Set()
+  for (const { key, target, printing, faceName, source, currentSource, reason } of transitions) {
+    const old = prior.get(key)
+    const current = base.groups.get(target)
+    assert(old && current && key !== target && !covered.has(key), 'Transição de arte inválida: ' + key)
+    assert(old.printing === printing && old.source === source && isHash(source) && isHash(currentSource), key)
+    assert(key.endsWith(':' + current.group.view), key)
+    assert(!base.groups.get(key)?.art.some(Boolean) && current.art.some(Boolean) && references.references[target], key)
+    assert(!references.provisionalUrls.has(currentSource) &&
+      current.group.links.some(link => link.printing === printing && (link.faceName ?? null) === faceName), key)
+    const image = base.printings.get(printing)?.image
+    assert((reason === 'same-image' && source === currentSource) ||
+      (reason === 'single-face-token' && faceName === null && current.group.view === 'standard' &&
+        !base.groups.has(key) && image && digest(image) === currentSource), key)
+    covered.add(key)
+  }
+  return covered
+}
+
 function transfer(publication, extension, old, oldExtension) {
   const legacy = publication.catalog.resources
   const names = new Set(old?.catalog.resources.map(row => row.sha256) ?? [])
@@ -143,7 +163,7 @@ function transfer(publication, extension, old, oldExtension) {
 }
 
 export async function prepareLocalIntegral({ publicationFile, packageFile, referencesFile,
-  destination, cache, caches = [], reuse, maxNew = 64, coverageFile }) {
+  destination, cache, caches = [], reuse, maxNew = 64, coverageFile, transitions = [] }) {
   assert(Number.isSafeInteger(maxNew) && maxNew >= 0 && maxNew <= 1200, 'Limite de geração inválido.')
   const root = resolve(destination)
   return exclusive(root, async () => {
@@ -172,10 +192,12 @@ export async function prepareLocalIntegral({ publicationFile, packageFile, refer
     const prior = await readState(priorFile, old?.integral && old.package.sha256)
     const evidence = coverageFile && await json(coverageFile)
     const coverage = evidence && validateCoverage(evidence, base, expected.sha256, prior, references)
-    const { rows, blocked, counts } = await generateRows(base, references, { prior, caches, cache, maxNew, coverage })
+    const reconciled = validateTransitions(transitions, base, prior, references)
+    const { rows, blocked, counts } = await generateRows(base, references, { prior, caches, cache, maxNew, coverage, reconciled })
     const report = { catalog: base.manifest.version, coverage: base.manifest.counts, counts, blocked,
-      documented: coverage && { absent: coverage.absent.size, remapped: coverage.remapped.size } }
+      documented: coverage && { absent: coverage.absent.size, remapped: coverage.remapped.size, reconciled: reconciled.size } }
     await atomic(join(root, '.integral-report.json'), JSON.stringify(report))
+    if (transitions.length) console.log(`${reconciled.size} vínculos de arte reconciliados.`)
     assert(!blocked.length, blocked.length + ' vínculos integrais bloqueados. Consulte .integral-report.json.')
     assert.equal(rows.filter(Boolean).length, base.manifest.counts.indexed)
 
