@@ -291,12 +291,13 @@ async function prepare() {
     const publicationFile = join(candidate, "publication.json");
     await writeFile(publicationFile, JSON.stringify(next));
     const proof = await json(join(candidate, "coverage-carry.json"));
+    const transitions = await json(join(candidate, "reference-transitions.json"));
     const coverageFile = join(candidate, "coverage-bound.json");
     await writeFile(coverageFile, JSON.stringify({ ...proof, catalogSha256: sha256 }));
     const { prepareLocalIntegral, verifyLocalIntegral } = await import("./integral-stage.mjs");
     const run = await prepareLocalIntegral({ publicationFile, packageFile: file, referencesFile: indexFile,
       destination: localStage, cache: join(work, "checkpoints"), caches: [join(work, "checkpoints/reference-images")],
-      reuse, coverageFile, maxNew: 64 });
+      reuse, coverageFile, transitions, maxNew: 64 });
     await verifyLocalIntegral(localStage);
     const result = await json(join(localStage, "manifest.json"));
     next = { ...next, integral: result.integral };

@@ -39,7 +39,7 @@ interface Card extends Face {
   promo?: boolean
 }
 interface Source { type: string; jsonl_download_uri: string; compressed_size: number; updated_at: string }
-interface Reference { image?: string; english: boolean }
+interface Reference { image?: string; english: boolean; singleFaceToken: boolean }
 interface LocalGroup { group: ArtGroup; references: Map<string, Reference> }
 
 const cache = resolve(process.argv.includes('--cache-dir') ? process.argv[process.argv.indexOf('--cache-dir') + 1] : '.cache')
@@ -167,11 +167,54 @@ function add(card: Card, prints: Map<string, Printing>, groups: Map<string, Loca
     const key = id + ':' + view
     const group: LocalGroup = groups.get(key) ?? { group: { id, view, links: [] }, references: new Map() }
     if (!group.references.has(card.id)) {
-      group.references.set(card.id, { image: url, english: card.lang === 'en' })
+      group.references.set(card.id, { image: url, english: card.lang === 'en',
+        singleFaceToken: card.layout === 'token' && !card.card_faces?.length })
       group.group.links.push({ printing: card.id, faceName: face === card ? undefined : face.printed_name ?? face.name })
     }
     groups.set(key, group)
   }
+}
+
+function referenceTransitions(base: NonNullable<typeof previous>, groups: Map<string, LocalGroup>) {
+  const missing = new Map<string, { key: string; faceName: string | null; view: View; source: string }[]>()
+  for (const [key, { group }] of base.groups) {
+    const stamp = referenceIndex[key]
+    // A single link lets us account for every printing covered by the old group.
+    if (!stamp || nextReferences[key] || group.links.length !== 1) continue
+    const [link] = group.links
+    if (link.printing !== stamp[0]) continue
+    const rows = missing.get(link.printing) ?? []
+    rows.push({ key, faceName: link.faceName ?? null, view: group.view, source: stamp[1] })
+    missing.set(link.printing, rows)
+  }
+
+  const matches = new Map<string, { key: string; target: string; printing: string; faceName: string | null;
+    source: string; currentSource: string; reason: 'same-image' | 'single-face-token' }[]>()
+  for (const [target, { group, references }] of groups) {
+    if (!nextReferences[target]) continue
+    for (const link of group.links) {
+      const printing = link.printing
+      const candidates = missing.get(printing)
+      if (!candidates) continue
+      const reference = references.get(printing)
+      const image = usableReference(reference)
+      if (!image) continue
+      const currentSource = digest(image)
+      for (const { key, faceName, view, source } of candidates) {
+        if (faceName !== (link.faceName ?? null) || view !== group.view) continue
+        const oldImage = base.printings.get(printing)?.image
+        // A single-faced token can receive a new image as well as a new illustration ID.
+        const replacesTokenImage = reference?.singleFaceToken && faceName === null && view === 'standard' &&
+          !groups.has(key) && oldImage && digest(oldImage) === source
+        const reason = source === currentSource ? 'same-image' : replacesTokenImage ? 'single-face-token' : undefined
+        if (!reason) continue
+        const targets = matches.get(key) ?? []
+        targets.push({ key, target, printing, faceName, source, currentSource, reason })
+        matches.set(key, targets)
+      }
+    }
+  }
+  return [...matches.values()].filter(targets => targets.length === 1).map(([transition]) => transition)
 }
 
 async function imageSlot() {
@@ -594,6 +637,8 @@ async function run() {
         entry?.group.links.some(link => link.printing === row.printing && (link.faceName ?? null) === row.faceName)
     })
     await atomic(join(output, 'coverage-carry.json'), JSON.stringify({ ...evidence, absent }))
+    const transitions = previous ? referenceTransitions(previous, groups) : []
+    await atomic(join(output, 'reference-transitions.json'), JSON.stringify(transitions))
   }
   await atomic(join(output, 'result.json'), JSON.stringify({ changed: !previous || changed }))
 }
