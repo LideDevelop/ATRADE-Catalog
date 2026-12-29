@@ -133,7 +133,9 @@ jobs:
           retention-days: 1
   deploy:
     needs: prepare
-    if: needs.prepare.outputs.publish == 'true' && github.run_attempt == '1'
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish == 'true' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: github-pages
