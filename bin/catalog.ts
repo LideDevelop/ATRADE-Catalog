@@ -544,6 +544,15 @@ async function run() {
     await writeIndex(join(output, 'references.json.gz'), previous.manifest.version, nextReferences)
     return
   }
+  // Preserve all printing links for the collection. Only the visual
+  // reference should prefer a playable card over an art-only printing.
+  for (const {group,references} of groups.values()) {
+    if (group.links.length < 2) continue
+    const art = group.links.filter(l=>prints.get(l.printing)?.setName.endsWith(' Art Series'))
+    if (art.length && group.links.some(l=>!art.includes(l) && usableReference(references.get(l.printing)))) {
+      for (const link of art) references.delete(link.printing)
+    }
+  }
   if (previous) {
     const index = option('--base-index')
     if (!index) throw new Error('Base incremental ausente. Prepare o bootstrap antes de atualizar.')

@@ -8,6 +8,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fetchCatalogBlob, validatePublication } from "../src/catalog/publication.ts";
 import { digest, readArchive, readIndex } from "./incremental.ts";
+import { correctionBase, prepareGameCards } from "./game-correction.mjs";
 
 const origin = "https://lidedevelop.github.io/ATRADE-Catalog/";
 const atrade = "https://atradeapp.netlify.app";
@@ -232,6 +233,10 @@ async function plan() {
   await writeFile(join(work, "active-manifest.json"), data);
   await output("active_sha", digest(data));
   if (process.env.MAINTENANCE_MODE === "verify") return;
+  if (current.package.sha256 === correctionBase) {
+    await output("refresh", "true");
+    return;
+  }
   const source = await sourceMeta();
   const newer = Date.parse(source.updated_at) > Date.parse(current.catalog.sourceDate);
   if (newer) await writeFile(join(work, "source.json"), JSON.stringify(source));
@@ -258,14 +263,23 @@ async function prepare() {
   await mkdir(site, { recursive: true });
   const { current, reuse, coverage } = await activeState();
   await assertActive(digest(await readFile(join(work, "active-manifest.json"))));
-  const source = await json(join(work, "source.json"));
   const base = await loadActive(current);
   const currentWithIndex = await attachIndex(current, base.indexFile);
-  const dump = await downloadSnapshot(source);
-  node("catalog.ts", "--full", "--input", dump, "--input-is-all-cards", "--source-date", source.updated_at,
-    "--cache-dir", join(work, "checkpoints"), "--out", candidate, "--base", base.file,
-    "--base-sha", base.validated.sha256, "--base-index", base.indexFile,
-    ...(coverage ? ["--integral-update", "--coverage-carry", coverage] : []));
+  const next = await buildCandidate(current, base, reuse, coverage);
+  if (next) await stageRelease(next, current, currentWithIndex, base);
+}
+
+async function buildCandidate(current, base, reuse, coverage) {
+  if (current.package.sha256 === correctionBase) {
+    await prepareGameCards(base, candidate, join(work, "checkpoints"), coverage);
+  } else {
+    const source = await json(join(work, "source.json"));
+    const dump = await downloadSnapshot(source);
+    node("catalog.ts", "--full", "--input", dump, "--input-is-all-cards", "--source-date", source.updated_at,
+      "--cache-dir", join(work, "checkpoints"), "--out", candidate, "--base", base.file,
+      "--base-sha", base.validated.sha256, "--base-index", base.indexFile,
+      ...(coverage ? ["--integral-update", "--coverage-carry", coverage] : []));
+  }
   if (!(await json(join(candidate, "result.json"))).changed) {
     console.log("Snapshot sem alterações relevantes para o scanner.");
     await output("publish", "false");
@@ -310,7 +324,19 @@ async function prepare() {
       integralSha256: next.integral.sha256, state: basename(run.state.file),
     }));
   }
-  await stageRelease(next, current, currentWithIndex, base);
+  return next;
+}
+
+async function previewGameCards() {
+  if (process.env.GITHUB_ACTIONS) throw new Error("Prévia exclusiva para uso local.");
+  const { current, reuse, coverage } = await activeState();
+  if (current.package.sha256 !== correctionBase) throw new Error("Base incorreta para a prévia.");
+  const input = resolve(process.argv[3]);
+  const base = { file: join(input, current.package.url), indexFile: join(input, current.incremental.url) };
+  await mkdir(site, { recursive: true });
+  const next = await buildCandidate(current, base, reuse, coverage);
+  await writeFile(join(site, "manifest.json"), JSON.stringify(next));
+  console.log(next.catalog.version, next.integral.sha256);
 }
 
 async function release() {
@@ -434,6 +460,7 @@ try {
   else if (mode === "predeploy") await assertActive(relative(process.env.EXPECTED_ACTIVE_SHA, /^[a-f0-9]{64}$/));
   else if (mode.startsWith("integral-local")) await integralLocal();
   else if (mode === "update") await prepare();
+  else if (mode === "preview-game") await previewGameCards();
   else throw new Error("Modo inválido.");
 } catch (error) {
   console.error(error.message);
